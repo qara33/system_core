@@ -76,6 +76,9 @@
 #include "util.h"
 #include "vendor_init.h"
 
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+
 [[maybe_unused]] static constexpr char APPCOMPAT_OVERRIDE_PROP_FOLDERNAME[] =
         "/dev/__properties__/appcompat_override";
 [[maybe_unused]] static constexpr char APPCOMPAT_OVERRIDE_PROP_TREE_FILE[] =
@@ -120,6 +123,8 @@ struct PropertyAuditData {
     const ucred* cr;
     const char* name;
 };
+
+static thread_local bool weaken_prop_override_security = false;
 
 static int PropertyAuditCallback(void* data, security_class_t /*cls*/, char* buf, size_t len) {
     auto* d = reinterpret_cast<PropertyAuditData*>(data);
@@ -397,13 +402,16 @@ static std::optional<uint32_t> PropertySet(const std::string& name, const std::s
     } else {
         prop_info* pi = (prop_info*)__system_property_find(name.c_str());
         if (pi != nullptr) {
-            // ro.* properties are actually "write-once".
-            if (StartsWith(name, "ro.")) {
+            // ro.* properties are actually "write-once", unless the system decides to
+            if (StartsWith(name, "ro.") && !weaken_prop_override_security) {
                 *error = "Read-only property was already set";
                 return {PROP_ERROR_READ_ONLY_PROPERTY};
             }
 
-            __system_property_update(pi, value.c_str(), valuelen);
+            if (__system_property_update(pi, value.c_str(), valuelen) < 0) {
+                *error = "__system_property_update failed";
+                return {PROP_ERROR_SET_FAILED};
+            }
         } else {
             int rc = __system_property_add(name.c_str(), name.size(), value.c_str(), valuelen);
             if (rc < 0) {
@@ -1146,6 +1154,135 @@ static void property_initialize_ro_vendor_api_level() {
     }
 }
 
+static std::string GetVbmetaSize() {
+    std::string suffix = android::base::GetProperty("ro.boot.slot_suffix", "");
+    if (suffix.empty()) {
+        LOG(INFO) << "GetVbmetaSize: ro.boot.slot_suffix is empty";
+    }
+
+    std::string path = "/dev/block/by-name/vbmeta" + suffix;
+    LOG(INFO) << "GetVbmetaSize: Attempting to open " << path;
+
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        LOG(ERROR) << "GetVbmetaSize: Failed to open " << path << ": " << strerror(errno);
+        return "";
+    }
+
+    uint8_t header[256];
+    ssize_t total = 0;
+    while (total < static_cast<ssize_t>(sizeof(header))) {
+        ssize_t r = TEMP_FAILURE_RETRY(read(fd, header + total, sizeof(header) - total));
+        if (r <= 0) break;
+        total += r;
+    }
+    uint64_t size = 0;
+    if (total < 28 || memcmp(header, "AVB0", 4) != 0) {
+        LOG(ERROR) << "GetVbmetaSize: No AVB0 magic in " << path << ", falling back to partition size";
+        if (ioctl(fd, BLKGETSIZE64, &size) < 0) {
+            off_t seek_size = lseek(fd, 0, SEEK_END);
+            size = (seek_size > 0) ? static_cast<uint64_t>(seek_size) : 0;
+        }
+    } else {
+        uint64_t auth = 0, aux = 0;
+        for (int i = 12; i < 20; i++) auth = (auth << 8) | header[i];
+        for (int i = 20; i < 28; i++) aux = (aux << 8) | header[i];
+        constexpr uint64_t kMaxAvbHeader = 1048576 - 256;
+        if (auth > kMaxAvbHeader || aux > kMaxAvbHeader - auth) {
+            LOG(ERROR) << "GetVbmetaSize: implausible AVB image header fields"
+                       << ", falling back to partition size";
+            if (ioctl(fd, BLKGETSIZE64, &size) < 0) {
+                off_t seek_size = lseek(fd, 0, SEEK_END);
+                size = (seek_size > 0) ? static_cast<uint64_t>(seek_size) : 0;
+            }
+        } else {
+            size = 256 + auth + aux;
+        }
+    }
+
+    close(fd);
+
+    if (size == 0) {
+        LOG(ERROR) << "GetVbmetaSize: could not determine size of " << path;
+        return "";
+    }
+    LOG(INFO) << "GetVbmetaSize: Size of " << path << ": " << size;
+    return std::to_string(size);
+}
+
+static void SetSafetyNetProps() {
+    std::string error;
+    uint32_t res;
+
+    const std::pair<const char*, const char*> props[] = {
+        {"ro.boot.flash.locked", "1"},
+        {"ro.boot.vbmeta.device_state", "locked"},
+        {"ro.boot.vbmeta.hash_alg", "sha256"},
+        {"ro.boot.vbmeta.avb_version", "1.0"},
+        {"ro.boot.vbmeta.invalidate_on_error", "yes"},
+        {"ro.boot.verifiedbootstate", "green"},
+        {"ro.boot.veritymode", "enforcing"},
+        {"ro.boot.warranty_bit", "0"},
+        {"ro.warranty_bit", "0"},
+        {"ro.debuggable", "0"},
+        {"ro.force.debuggable", "0"},
+        {"ro.adb.secure", "1"},
+        {"ro.secure", "1"},
+        {"ro.bootimage.build.type", "user"},
+        {"ro.build.type", "user"},
+        {"ro.build.keys", "release-keys"},
+        {"ro.build.tags", "release-keys"},
+        {"ro.system.build.tags", "release-keys"},
+        {"ro.product.build.type", "user"},
+        {"ro.system_dlkm.build.type", "user"},
+        {"ro.odm.build.type", "user"},
+        {"ro.system.build.type", "user"},
+        {"ro.system_ext.build.type", "user"},
+        {"ro.vendor.build.type", "user"},
+        {"ro.vendor_dlkm.build.type", "user"},
+        {"ro.vendor.boot.warranty_bit", "0"},
+        {"ro.vendor.warranty_bit", "0"},
+        {"vendor.boot.vbmeta.device_state", "locked"},
+        {"vendor.boot.verifiedbootstate", "green"},
+        {"oplusboot.verifiedbootstate", "green"},
+        {"ro.oem_unlock_supported", "0"},
+        {"ro.crypto.state", "encrypted"},
+        {"ro.is_ever_orange", "0"},
+        {"ro.secureboot.devicelock", "1"},
+        {"ro.secureboot.lockstate", "locked"},
+        {"ro.boot.selinux", "enforcing"},
+        {"ro.build.selinux", "1"},
+        {"ro.build.selinux.enforce", "1"}
+    };
+
+    for (const auto& [name, value] : props) {
+        res = PropertySetNoSocket(name, value, &error);
+        if (res == PROP_SUCCESS) {
+            LOG(INFO) << "Property '" << name << "' set successfully to '" << value << "'";
+        } else {
+            LOG(ERROR) << "Failed to set property '" << name
+                       << "' to '" << value << "': err=" << res << " (" << error << ")";
+        }
+    }
+}
+
+static void LoadVbMetaOverrides() {
+    uint32_t res;
+    std::string error;
+    std::string vbmeta_size = GetVbmetaSize();
+    if (!vbmeta_size.empty()) {
+        res = PropertySetNoSocket("ro.boot.vbmeta.size", vbmeta_size, &error);
+        if (res == PROP_SUCCESS) {
+            LOG(INFO) << "GetVbmetaSize: Property 'ro.boot.vbmeta.size' set successfully to '" << vbmeta_size << "'";
+        } else {
+            LOG(ERROR) << "GetVbmetaSize: Failed to set property 'ro.boot.vbmeta.size' to '" << vbmeta_size
+                       << "': err=" << res << " (" << error << ")";
+        }
+    } else {
+        LOG(INFO) << "GetVbmetaSize: Failed to get vbmeta size";
+    }
+}
+
 void PropertyLoadBootDefaults() {
     // We read the properties and their values into a map, in order to always allow properties
     // loaded in the later property files to override the properties in loaded in the earlier
@@ -1240,6 +1377,9 @@ void PropertyLoadBootDefaults() {
         }
     }
 
+    // Weaken property override security during execution of the vendor init extension
+    weaken_prop_override_security = true;
+
     // Update with vendor-specific property runtime overrides
     vendor_load_properties();
 
@@ -1247,6 +1387,17 @@ void PropertyLoadBootDefaults() {
     property_derive_build_fingerprint();
     property_initialize_ro_cpu_abilist();
     property_initialize_ro_vendor_api_level();
+
+    // Report a valid verified boot chain to make Play Integrity checks pass.
+    // This needs to be done before parsing the kernel cmdline as these
+    // properties are read-only and will be set to invalid values with
+    // androidboot cmdline arguments.
+    if (SPOOF_SAFETYNET && !IsMicrodroid() && !IsRecoveryMode()) {
+        SetSafetyNetProps();
+    }
+
+    // Restore the normal property override security after init extension is executed
+    weaken_prop_override_security = false;
 
     update_sys_usb_config();
 }
@@ -1465,6 +1616,13 @@ static void HandleInitSocket() {
                 // Always enable usb adb if device is booted with debug ramdisk.
                 update_sys_usb_config();
             }
+
+            if (SPOOF_SAFETYNET && !IsMicrodroid() && !IsRecoveryMode()) {
+                weaken_prop_override_security = true;
+                LoadVbMetaOverrides();
+                weaken_prop_override_security = false;
+            }
+
             InitPropertySet("ro.persistent_properties.ready", "true");
             persistent_properties_loaded = true;
             break;
